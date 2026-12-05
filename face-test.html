@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Glitch Cam face test</title>
+    <!--
+      A throwaway test, not part of Glitch Cam: does finding and masking a face run fast enough on the phone?
+      It loads Google's MediaPipe tools from the internet each time (about 4 MB for the face outline
+      and 250 KB for the cut-out), so it needs internet. Nothing from the camera leaves the phone.
+    -->
+    <style>
+      :root { color-scheme: dark; }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: #0b0b0d; color: #eee; font: 15px/1.4 system-ui, sans-serif; }
+      main { max-width: 640px; margin: 0 auto; padding: 12px 12px 40px; }
+      h1 { font-size: 18px; margin: 4px 0 8px; }
+      .view { position: relative; background: #000; border-radius: 10px; overflow: hidden; min-height: 200px; }
+      canvas#out { display: block; width: 100%; height: auto; }
+      canvas#out.mirror { transform: scaleX(-1); }
+      #msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+             text-align: center; padding: 20px; background: #000c; }
+      #msg[hidden] { display: none; }
+      #stats { font: 13px/1.3 ui-monospace, monospace; background: #1a1a1f; border-radius: 8px; padding: 8px 10px; margin: 8px 0; }
+      .row { margin: 10px 0; }
+      .row > span { display: block; font-size: 13px; color: #aaa; margin-bottom: 4px; }
+      .seg { display: flex; flex-wrap: wrap; gap: 6px; }
+      .seg button, .big { background: #24242b; color: #eee; border: 1px solid #3a3a44; border-radius: 8px;
+             padding: 9px 12px; font: inherit; }
+      .seg button[aria-pressed="true"] { background: #e33b6f; border-color: #e33b6f; color: #fff; }
+      .big { width: 100%; padding: 14px; font-weight: 600; background: #e33b6f; border-color: #e33b6f; }
+      .note { font-size: 13px; color: #999; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Face mask test</h1>
+      <div class="view">
+        <canvas id="out" width="480" height="360"></canvas>
+        <div id="msg"><div><button class="big" id="start">Start camera</button>
+          <p class="note">Needs internet: it loads the face tools (about 4 MB) the first time.</p></div></div>
+      </div>
+      <div id="stats">Not started</div>
+
+      <div class="row"><span>How the face is found</span><div class="seg" data-key="mode">
+        <button data-v="oval" aria-pressed="true">Face outline</button>
+        <button data-v="facehair">Face + hair</button>
+        <button data-v="person">Whole person</button>
+      </div></div>
+      <div class="row"><span>Background effect</span><div class="seg" data-key="bg">
+        <button data-v="pixel" aria-pressed="true">Pixel blocks</button>
+        <button data-v="rgb">RGB split</button>
+        <button data-v="slice">Slice glitch</button>
+        <button data-v="white">White</button>
+        <button data-v="black">Black</button>
+        <button data-v="none">None</button>
+      </div></div>
+      <div class="row"><span>Face effect</span><div class="seg" data-key="face">
+        <button data-v="clean" aria-pressed="true">Clean</button>
+        <button data-v="mono">Hard black and white</button>
+        <button data-v="invert">Invert</button>
+        <button data-v="fmlines">Wave lines (RB-444)</button>
+        <button data-v="stencil">Line stencil (RB-440)</button>
+      </div></div>
+      <div class="row"><span>Look for the face every</span><div class="seg" data-key="every">
+        <button data-v="1">1 frame</button>
+        <button data-v="2" aria-pressed="true">2 frames</button>
+        <button data-v="4">4 frames</button>
+        <button data-v="8">8 frames</button>
+      </div></div>
+      <div class="row"><span>Run the face tools on</span><div class="seg" data-key="delegate">
+        <button data-v="GPU" aria-pressed="true">Graphics chip (GPU)</button>
+        <button data-v="CPU">Main chip (CPU)</button>
+      </div></div>
+      <div class="row"><span>Camera</span><div class="seg">
+        <button id="flip">Switch front / back</button>
+      </div></div>
+      <p class="note">"Face + hair" and "Whole person" load a small extra tool (250 KB) the first time you tap them.</p>
+    </main>
+
+    <script type="module">
+      const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3';
+      const FACE_MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+      const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
+      const WIDTH = 480; // the picture is worked on at this width, to keep the phone quick
+
+      const out = document.getElementById('out');
+      const ctx = out.getContext('2d');
+      const msg = document.getElementById('msg');
+      const stats = document.getElementById('stats');
+      const video = document.createElement('video');
+      video.playsInline = true; video.muted = true;
+
+      const settings = { mode: 'oval', bg: 'pixel', face: 'clean', every: 2, delegate: 'GPU' };
+      let facing = 'user';
+      let vision, faceTool, segTool, segLoading = false, segLabels = [], segSeen = '', segDelegate = '';
+      let running = false, frame = 0, lastTs = 0, haveMask = false;
+      // The cut-out tool can get stuck seeing nobody (seen after pointing it at someone else and back)
+      // while the face tool still finds the face. Count those checks and remake the cut-out tool.
+      const STUCK_CHECKS = 15;
+      let segFails = 0, segRestarts = 0;
+      let checkMs = 0, fps = 0, fpsFrames = 0, fpsStart = performance.now(), faces = 0, delegateUsed = '';
+
+      const make = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+      let W = WIDTH, H = 360;
+      let maskC = make(W, H), faceC = make(W, H), tmpC = make(W, H), smallC = make(16, 12), segC = make(256, 256);
+      const chan = [make(W, H), make(W, H), make(W, H)];
+
+      function sizeTo(w, h) {
+        W = WIDTH; H = Math.round(WIDTH * h / w);
+        for (const c of [out, maskC, faceC, tmpC, ...chan]) { c.width = W; c.height = H; }
+        smallC.width = Math.max(8, Math.round(W / 14)); smallC.height = Math.max(6, Math.round(H / 14));
+      }
+
+      function show(text) { msg.hidden = false; msg.firstElementChild.innerHTML = ''; const p = document.createElement('p'); p.textContent = text; msg.firstElementChild.append(p); }
+
+      // ---- the buttons ----
+      for (const group of document.querySelectorAll('.seg[data-key]')) {
+        group.addEventListener('click', (e) => {
+          const b = e.target.closest('button'); if (!b) return;
+          for (const x of group.children) x.setAttribute('aria-pressed', String(x === b));
+          const key = group.dataset.key;
+          settings[key] = key === 'every' ? Number(b.dataset.v) : b.dataset.v;
+          if (key === 'mode') { haveMask = false; segFails = 0; if (settings.mode !== 'oval') loadSeg(); }
+          if (key === 'delegate') reloadTools();
+        });
+      }
+      document.getElementById('flip').addEventListener('click', () => { facing = facing === 'user' ? 'environment' : 'user'; startCamera(); });
+      document.getElementById('start').addEventListener('click', start);
+
+      // ---- loading the tools ----
+      async function makeTool(Kind, options, force) {
+        const want = force || settings.delegate;
+        try { delegateUsed = want; return await Kind.createFromOptions(vision, { ...options, baseOptions: { ...options.baseOptions, delegate: want } }); }
+        catch { delegateUsed = 'CPU'; return await Kind.createFromOptions(vision, { ...options, baseOptions: { ...options.baseOptions, delegate: 'CPU' } }); }
+      }
+
+      let reloading = false;
+      async function reloadTools() {
+        if (!vision || reloading) return;
+        reloading = true;
+        const oldFace = faceTool, oldSeg = segTool;
+        faceTool = null; segTool = null; haveMask = false; checkMs = 0;
+        stats.textContent = 'Switching to the ' + settings.delegate + '...';
+        try { oldFace?.close(); oldSeg?.close(); } catch {}
+        try {
+          faceTool = await makeTool(mp.FaceLandmarker, { baseOptions: { modelAssetPath: FACE_MODEL }, runningMode: 'VIDEO', numFaces: 1 });
+          if (settings.mode !== 'oval') await loadSeg();
+        } catch (err) { stats.textContent = 'The face tools could not load: ' + (err?.message || err); }
+        reloading = false;
+      }
+
+      let mp;
+      async function start() {
+        show('Loading the face tools...');
+        try {
+          mp = await import(MP + '/vision_bundle.mjs');
+          vision = await mp.FilesetResolver.forVisionTasks(MP + '/wasm');
+          faceTool = await makeTool(mp.FaceLandmarker, { baseOptions: { modelAssetPath: FACE_MODEL }, runningMode: 'VIDEO', numFaces: 1 });
+        } catch (err) {
+          show('The face tools could not load. Check the phone has internet, then reload this page. (' + (err?.message || err) + ')');
+          return;
+        }
+        await startCamera();
+      }
+
+      async function loadSeg() {
+        if (segTool || segLoading || !vision) return;
+        segLoading = true;
+        try {
+          // Google's small person cut-out (about 250 KB). It gives a soft "how sure is this a person" mask
+          // rather than numbered labels, so the label mix-up seen on phone graphics chips can't happen here.
+          const faceDelegate = delegateUsed;
+          segTool = await makeTool(mp.ImageSegmenter, { baseOptions: { modelAssetPath: SEG_MODEL }, runningMode: 'VIDEO', outputCategoryMask: false, outputConfidenceMasks: true });
+          segDelegate = delegateUsed; delegateUsed = faceDelegate;
+          segLabels = segTool.getLabels();
+        } catch (err) { stats.textContent = 'The cut-out tool could not load: ' + (err?.message || err); }
+        segLoading = false;
+      }
+
+      async function remakeSeg(stuck) {
+        if (segLoading || reloading || !vision) return;
+        const old = segTool;
+        segTool = null; segFails = 0; haveMask = false;
+        if (stuck) segRestarts++;
+        try { old?.close(); } catch {}
+        await loadSeg();
+      }
+
+      async function startCamera() {
+        if (video.srcObject) for (const t of video.srcObject.getTracks()) t.stop();
+        show('Starting the camera...');
+        try {
+          video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+          await video.play();
+        } catch (err) {
+          show('The camera could not start. If Chrome asked, tap Allow. If you refused it, tap the icon left of the address, then Permissions, and allow the camera. (' + (err?.name || err) + ')');
+          return;
+        }
+        sizeTo(video.videoWidth || 640, video.videoHeight || 480);
+        out.classList.toggle('mirror', facing === 'user');
+        msg.hidden = true; haveMask = false;
+        if (!running) { running = true; requestAnimationFrame(loop); }
+      }
+
+      // ---- finding the face, every N frames ----
+      function nextTs() { const t = performance.now(); lastTs = t > lastTs ? t : lastTs + 1; return lastTs; }
+
+      function findFace() {
+        const t0 = performance.now();
+        if (!faceTool) return;
+        if (settings.mode === 'oval') {
+          const res = faceTool.detectForVideo(video, nextTs());
+          faces = res.faceLandmarks.length;
+          const m = maskC.getContext('2d');
+          m.clearRect(0, 0, W, H);
+          if (faces) { drawOval(m, res.faceLandmarks[0]); haveMask = true; } else haveMask = false;
+        } else if (segTool) {
+          // "Face + hair" = the person cut-out, kept only in a head-shaped area round the face points.
+          let facePts = null;
+          if (settings.mode === 'facehair') facePts = faceTool.detectForVideo(video, nextTs()).faceLandmarks[0] || null;
+          let sawPerson = false;
+          try {
+          segTool.segmentForVideo(video, nextTs(), (res) => {
+            const masks = res.confidenceMasks; if (!masks?.length) { haveMask = false; return; }
+            const cm = masks[masks.length - 1]; // the last mask is "person" (the small model gives only that one)
+            const data = cm.getAsFloat32Array();
+            const w = cm.width, h = cm.height;
+            if (segC.width !== w || segC.height !== h) { segC.width = w; segC.height = h; }
+            const sctx = segC.getContext('2d');
+            const img = sctx.createImageData(w, h);
+            let sum = 0;
+            for (let i = 0; i < data.length; i++) {
+              const v = data[i] < 0 ? 0 : data[i] > 1 ? 1 : data[i];
+              img.data[i * 4 + 3] = v * 255; sum += v;
+            }
+            const share = sum / data.length;
+            sctx.putImageData(img, 0, 0);
+            const m = maskC.getContext('2d');
+            m.clearRect(0, 0, W, H);
+            m.imageSmoothingEnabled = true;
+            m.drawImage(segC, 0, 0, W, H);
+            if (settings.mode === 'facehair' && facePts) {
+              m.globalCompositeOperation = 'destination-in';
+              m.filter = 'blur(6px)';
+              m.fillStyle = '#fff';
+              m.beginPath();
+              headShape(m, facePts);
+              m.fill();
+              m.filter = 'none';
+              m.globalCompositeOperation = 'source-over';
+            }
+            segSeen = `person ${Math.round(100 * share)}% of the picture` + (settings.mode === 'facehair' ? (facePts ? ', face found' : ', no face') : '');
+            faces = share > 0.01 && (settings.mode !== 'facehair' || facePts) ? 1 : 0;
+            haveMask = faces > 0;
+            sawPerson = share > 0.01;
+          });
+          } catch (err) { haveMask = false; segSeen = 'the cut-out failed: ' + (err?.message || err); }
+          // Nobody in the cut-out, yet a face is in the picture: the cut-out tool is stuck.
+          if (sawPerson) segFails = 0;
+          else {
+            const faceThere = settings.mode === 'facehair' ? facePts : faceTool.detectForVideo(video, nextTs()).faceLandmarks[0];
+            segFails = faceThere ? segFails + 1 : 0;
+            if (segFails >= STUCK_CHECKS) remakeSeg(true);
+          }
+        } else { haveMask = false; }
+        checkMs = checkMs ? checkMs * 0.8 + (performance.now() - t0) * 0.2 : performance.now() - t0;
+      }
+
+      // The face's ready-made outline follows the jaw and cheeks, so when the head turns the nose and
+      // near cheek stick out past it and get cut off. Instead wrap a band round ALL 478 face points
+      // (their convex hull, which takes in the nose in profile), then push it out a little from the middle.
+      const GROW = 1.1;
+      function hull(points) {
+        const p = points.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+        const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+        const lower = [], upper = [];
+        for (const q of p) { while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], q) <= 0) lower.pop(); lower.push(q); }
+        for (let i = p.length - 1; i >= 0; i--) { const q = p[i]; while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], q) <= 0) upper.pop(); upper.push(q); }
+        return lower.slice(0, -1).concat(upper.slice(0, -1));
+      }
+      // An oval round the head: from well above the eyebrows (for hair) to a little under the chin,
+      // and wider than the face, so long hair at the sides is kept too.
+      function headShape(m, pts) {
+        let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+        for (const p of pts) { const x = p.x * W, y = p.y * H; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+        const fw = x1 - x0, fh = y1 - y0;
+        m.ellipse((x0 + x1) / 2, y0 + fh * 0.35, fw * 0.95, fh * 0.95, 0, 0, Math.PI * 2);
+      }
+      function drawOval(m, pts) {
+        const ring = hull(pts.map((p) => [p.x * W, p.y * H]));
+        let cx = 0, cy = 0;
+        for (const [x, y] of ring) { cx += x; cy += y; }
+        cx /= ring.length; cy /= ring.length;
+        m.beginPath();
+        ring.forEach(([x, y], k) => {
+          const gx = cx + (x - cx) * GROW, gy = cy + (y - cy) * GROW;
+          if (k === 0) m.moveTo(gx, gy); else m.lineTo(gx, gy);
+        });
+        m.closePath();
+        m.fillStyle = '#fff';
+        m.filter = 'blur(3px)';
+        m.fill();
+        m.filter = 'none';
+      }
+
+      // ---- drawing ----
+      function drawBackground() {
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.filter = 'none';
+        if (settings.bg === 'black' || settings.bg === 'white') { ctx.fillStyle = settings.bg === 'black' ? '#000' : '#fff'; ctx.fillRect(0, 0, W, H); return; }
+        if (settings.bg === 'none') { ctx.drawImage(video, 0, 0, W, H); return; }
+        if (settings.bg === 'pixel') {
+          const s = smallC.getContext('2d');
+          s.drawImage(video, 0, 0, smallC.width, smallC.height);
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(smallC, 0, 0, W, H);
+          ctx.imageSmoothingEnabled = true;
+          return;
+        }
+        if (settings.bg === 'rgb') {
+          const colours = ['#f00', '#0f0', '#00f'];
+          const shift = 6 + Math.round(Math.sin(frame / 7) * 6);
+          chan.forEach((c, k) => {
+            const x = c.getContext('2d');
+            x.globalCompositeOperation = 'source-over'; x.drawImage(video, 0, 0, W, H);
+            x.globalCompositeOperation = 'multiply'; x.fillStyle = colours[k]; x.fillRect(0, 0, W, H);
+          });
+          ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+          ctx.globalCompositeOperation = 'lighter';
+          ctx.drawImage(chan[0], -shift, 0); ctx.drawImage(chan[1], 0, 0); ctx.drawImage(chan[2], shift, 0);
+          ctx.globalCompositeOperation = 'source-over';
+          return;
+        }
+        if (settings.bg === 'slice') {
+          ctx.filter = 'grayscale(1) contrast(1.6)';
+          ctx.drawImage(video, 0, 0, W, H);
+          ctx.filter = 'none';
+          const t = tmpC.getContext('2d');
+          t.drawImage(out, 0, 0);
+          for (let k = 0; k < 9; k++) {
+            const y = Math.random() * H, h = 4 + Math.random() * 28, dx = (Math.random() - 0.5) * 80;
+            ctx.drawImage(tmpC, 0, y, W, h, dx, y, W, h);
+          }
+        }
+      }
+
+      // ---- line face effects: black ink on white paper, so they print cleanly ----
+      // "Wave lines" (after RB-444): rows of scan lines that wiggle faster and wider where the face is darker.
+      // "Line stencil" (after RB-440): upright lines that get thicker where the face is darker, like a line halftone.
+      function lineEffect(f, kind) {
+        f.filter = 'grayscale(1) contrast(1.5) blur(1px)';
+        f.drawImage(video, 0, 0, W, H);
+        f.filter = 'none';
+        const img = f.getImageData(0, 0, W, H), px = img.data;
+        // Stretch the greys to the face's own range (inside the mask), so a light face still gets lines,
+        // and keep a thin line even in the lightest spots, so the face's shape always shows.
+        const mask = maskC.getContext('2d').getImageData(0, 0, W, H).data;
+        const hist = new Uint32Array(256); let n = 0;
+        for (let i = 0; i < W * H; i += 3) if (mask[i * 4 + 3] > 128) { hist[px[i * 4]]++; n++; }
+        let lo = 0, hi = 255;
+        if (n > 50) {
+          let c = 0; for (lo = 0; lo < 255 && (c += hist[lo]) < n * 0.04; lo++);
+          c = 0; for (hi = 255; hi > 0 && (c += hist[hi]) < n * 0.04; hi--);
+          if (hi - lo < 40) { const m = (hi + lo) / 2; lo = m - 20; hi = m + 20; }
+        }
+        const MIN_INK = 0.14;
+        const dark = new Float32Array(W * H);
+        for (let i = 0; i < W * H; i++) {
+          let v = (hi - px[i * 4]) / (hi - lo); v = v < 0 ? 0 : v > 1 ? 1 : v;
+          dark[i] = MIN_INK + (1 - MIN_INK) * v;
+        }
+        const out = new Uint8ClampedArray(W * H).fill(255); // 255 = paper, 0 = ink
+        if (kind === 'stencil') {
+          const P = 5;
+          for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+            const mid = Math.min(W - 1, x - (x % P) + 2);
+            if ((x % P) + 0.5 < dark[y * W + mid] * P * 0.95) out[y * W + x] = 0;
+          }
+        } else {
+          const P = 7;
+          for (let yc = P / 2; yc < H; yc += P) {
+            const row = Math.round(yc);
+            let phase = frame * 0.05, prev = yc;
+            for (let x = 0; x < W; x++) {
+              const d = dark[row * W + x];
+              phase += 0.12 + 1.2 * d;
+              const y = yc + P * 0.45 * d * Math.sin(phase);
+              const half = 0.5 + 0.9 * d;
+              const top = Math.max(0, Math.floor(Math.min(prev, y) - half)), bot = Math.min(H - 1, Math.ceil(Math.max(prev, y) + half));
+              for (let yy = top; yy <= bot; yy++) out[yy * W + x] = 0;
+              prev = y;
+            }
+          }
+        }
+        for (let i = 0; i < W * H; i++) { const v = out[i]; px[i * 4] = px[i * 4 + 1] = px[i * 4 + 2] = v; px[i * 4 + 3] = 255; }
+        f.putImageData(img, 0, 0);
+      }
+
+      function drawFace() {
+        if (!haveMask) return;
+        const f = faceC.getContext('2d');
+        f.globalCompositeOperation = 'source-over';
+        f.filter = settings.face === 'mono' ? 'grayscale(1) contrast(3)' : settings.face === 'invert' ? 'invert(1)' : 'none';
+        f.drawImage(video, 0, 0, W, H);
+        f.filter = 'none';
+        if (settings.face === 'fmlines' || settings.face === 'stencil') lineEffect(f, settings.face);
+        f.globalCompositeOperation = 'destination-in';
+        f.drawImage(maskC, 0, 0);
+        f.globalCompositeOperation = 'source-over';
+        ctx.drawImage(faceC, 0, 0);
+      }
+
+      function loop() {
+        if (video.readyState >= 2) {
+          if (frame % settings.every === 0) {
+            try { findFace(); } catch (err) { stats.textContent = 'Face check failed: ' + (err?.message || err); }
+          }
+          drawBackground();
+          drawFace();
+          frame++; fpsFrames++;
+          const now = performance.now();
+          if (now - fpsStart > 1000) {
+            fps = fpsFrames * 1000 / (now - fpsStart); fpsFrames = 0; fpsStart = now;
+            const tool = settings.mode === 'oval' ? 'face outline' : segTool ? 'cut-out' : segLoading ? 'cut-out (loading...)' : 'cut-out (not loaded)';
+            stats.textContent = `${fps.toFixed(0)} frames a second · face check takes ${checkMs.toFixed(0)} ms · face ${faces ? 'found' : 'not found'}\n` +
+              `Tool: ${tool} on ${settings.mode === 'oval' ? delegateUsed : segDelegate || 'CPU'} · picture ${W}×${H}` +
+              (settings.mode !== 'oval' && segSeen ? `\nSees: ${segSeen}` : '') +
+              (segRestarts ? `\nCut-out restarted ${segRestarts} time${segRestarts === 1 ? '' : 's'} after it stopped seeing you` : '');
+            stats.style.whiteSpace = 'pre-wrap';
+          }
+        }
+        requestAnimationFrame(loop);
+      }
+    </script>
+  </body>
+</html>
